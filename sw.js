@@ -1,45 +1,108 @@
-const CACHE_NAME = 'trailmark-cache-v2';
-const ASSETS_TO_CACHE = [
+importScripts('version.js');
+
+const SHELL_CACHE = 'trailmark-shell-' + self.APP_VERSION;
+const FONT_CACHE = 'trailmark-fonts-v1';
+const SHELL = [
   './',
-  './index.html',
-  './manifest.json',
-  './icon-192.png',
-  './icon-512.png',
-  './icon-maskable-512.png'
+  'index.html',
+  'styles.css',
+  'app.js',
+  'config.js',
+  'version.js',
+  'manifest.webmanifest',
+  'favicon.svg',
+  'icon-192.png',
+  'icon-512.png',
+  'icon-maskable-512.png',
+  'apple-touch-icon.png'
 ];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS_TO_CACHE))
+    (async () => {
+      const cache = await caches.open(SHELL_CACHE);
+      await Promise.all(
+        SHELL.map(async (u) => {
+          try {
+            const res = await fetch(new Request(u, { cache: 'reload' }));
+            if (res.ok) await cache.put(u, res);
+          } catch (e) {}
+        })
+      );
+    })()
   );
-  self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(
-        keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))
-      )
-    )
+    (async () => {
+      const keys = await caches.keys();
+      await Promise.all(keys.filter((k) => k !== SHELL_CACHE && k !== FONT_CACHE).map((k) => caches.delete(k)));
+      await self.clients.claim();
+    })()
   );
-  self.clients.claim();
 });
 
-self.addEventListener('fetch', (event) => {
-  if (event.request.method !== 'GET') return;
-  event.respondWith(
-    caches.match(event.request).then((cached) => {
-      if (cached) return cached;
-      return fetch(event.request)
-        .then((response) => {
-          if (response && response.status === 200 && response.type === 'basic') {
-            const responseClone = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, responseClone));
-          }
-          return response;
-        })
-        .catch(() => caches.match('./index.html'));
+self.addEventListener('message', (event) => {
+  const type = event.data && event.data.type;
+  if (type === 'SKIP_WAITING') self.skipWaiting();
+});
+
+async function clean(res) {
+  if (!res.redirected) return res;
+  const body = await res.blob();
+  return new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
+}
+
+async function networkFirst(req, url) {
+  const cache = await caches.open(SHELL_CACHE);
+  const key = new Request(url.origin + url.pathname);
+  try {
+    const res = await clean(await fetch(new Request(req.url, { cache: 'no-cache', credentials: 'same-origin' })));
+    if (res.ok && res.type === 'basic') cache.put(key, res.clone());
+    return res;
+  } catch (e) {
+    const hit =
+      (await cache.match(key)) ||
+      (req.mode === 'navigate' ? (await cache.match('index.html')) || (await cache.match('./')) : null);
+    if (hit) return hit;
+    return new Response('Offline', { status: 503, headers: { 'Content-Type': 'text/plain' } });
+  }
+}
+
+async function staleWhileRevalidate(req) {
+  const cache = await caches.open(FONT_CACHE);
+  const hit = await cache.match(req);
+  const net = fetch(req)
+    .then((res) => {
+      if (res && (res.ok || res.type === 'opaque')) cache.put(req, res.clone());
+      return res;
     })
+    .catch(() => null);
+  return hit || (await net) || Response.error();
+}
+
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.searchParams.has('nc')) return;
+  if (url.origin === self.location.origin) {
+    event.respondWith(networkFirst(req, url));
+    return;
+  }
+  if (url.hostname === 'fonts.googleapis.com' || url.hostname === 'fonts.gstatic.com') {
+    event.respondWith(staleWhileRevalidate(req));
+  }
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  event.waitUntil(
+    (async () => {
+      const list = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      if (list.length) return list[0].focus();
+      return self.clients.openWindow('./');
+    })()
   );
 });
