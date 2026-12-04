@@ -106,3 +106,23 @@ self.addEventListener('notificationclick', (event) => {
     })()
   );
 });
+
+self.addEventListener('push', (event) => {
+  let data = {};
+  try {
+    data = event.data ? event.data.json() : {};
+  } catch (e) {
+    data = {};
+  }
+  const title = data.t || 'Trailmark';
+  const body = data.b || 'Time to check in on your habits.';
+  event.waitUntil(
+    self.registration.showNotification(title, {
+      body,
+      tag: data.tag || 'trailmark',
+      icon: 'icon-192.png',
+      badge: 'icon-192.png',
+      renotify: true
+    })
+  );
+});

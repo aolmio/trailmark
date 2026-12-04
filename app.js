@@ -8,6 +8,8 @@ const K_SESSION = 'trailmark.session';
 const K_THEME = 'trailmark.theme';
 const K_NONCE = 'trailmark.nonce';
 const K_REM = 'trailmark.reminders';
+const K_STYLE = 'trailmark.style';
+const K_PUSH = 'trailmark.push';
 const DRIVE = 'https://www.googleapis.com/drive/v3';
 const UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
 const FILE_NAME = 'trailmark-data.json';
@@ -368,6 +370,7 @@ async function syncNow() {
     ok = true;
     const mutated = runCheckIn();
     setSync('synced');
+    schedulePushSync(800);
     if (changed || mutated) render();
   } catch (e) {
     if (e.code === 'AUTH') handleSessionLost();
@@ -394,6 +397,7 @@ function touch() {
   saveState();
   renderChrome();
   scheduleSync();
+  schedulePushSync();
 }
 
 function syncView() {
@@ -463,6 +467,9 @@ function handleSessionLost() {
 }
 
 async function signOut(force) {
+  try {
+    if (pushEnabled() && getSession()) await disablePush();
+  } catch (e) {}
   if (!force && getSession() && state.meta.dirty) {
     await syncNow();
     if (state.meta.dirty) {
@@ -759,6 +766,7 @@ function remindersDue() {
 }
 
 async function checkReminders() {
+  if (pushEnabled()) return;
   if (!('Notification' in window) || Notification.permission !== 'granted') return;
   const due = remindersDue();
   if (!due.length) return;
@@ -774,11 +782,131 @@ async function checkReminders() {
     );
   } catch (e) {}
 }
+
+const pushEnabled = () => {
+  try {
+    return localStorage.getItem(K_PUSH) === '1';
+  } catch (e) {
+    return false;
+  }
+};
+const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const push = { timer: null, msg: '', busy: false, key: '' };
+
+function keyBytes(s) {
+  const raw = atob((s + '='.repeat((4 - (s.length % 4)) % 4)).replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+}
+
+async function workerJson(path, method, body) {
+  const s = getSession();
+  const headers = {};
+  if (s) headers.Authorization = 'Bearer ' + s;
+  if (body) headers['Content-Type'] = 'application/json';
+  let res;
+  try {
+    res = await fetch(WORKER + path, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  } catch (e) {
+    throw new Error('Cannot reach the Worker');
+  }
+  let j = {};
+  try {
+    j = await res.json();
+  } catch (e) {}
+  if (res.status === 401) throw authError();
+  if (res.status === 501) throw new Error('Push is not set up on the Worker yet (D1 binding missing)');
+  if (!res.ok) throw new Error(j.error || 'Worker error ' + res.status);
+  return j;
+}
+
+async function ensureSub() {
+  if (!push.key) push.key = (await workerJson('/push/key', 'GET')).key;
+  const reg = await navigator.serviceWorker.ready;
+  let sub = await reg.pushManager.getSubscription();
+  if (sub) {
+    const cur = sub.options && sub.options.applicationServerKey ? new Uint8Array(sub.options.applicationServerKey) : null;
+    const want = keyBytes(push.key);
+    const same = cur && cur.length === want.length && cur.every((b, i) => b === want[i]);
+    if (!same) {
+      await sub.unsubscribe();
+      sub = null;
+    }
+  }
+  if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(push.key) });
+  return sub;
+}
+
+function pushPayload(sub) {
+  const t = todayStr();
+  const done = state.habits
+    .filter((h) => isCredited(h, t) || (h.type === 'weekly' && weekCount(h, new Date()) >= h.weeklyGoal))
+    .map((h) => h.id);
+  return {
+    subscription: sub.toJSON(),
+    tz: (Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'),
+    date: t,
+    doneIds: done,
+    reminders: state.habits
+      .filter((h) => h.reminder.enabled && h.type !== 'break')
+      .map((h) => ({ id: h.id, name: h.name, emoji: h.emoji, time: h.reminder.time }))
+  };
+}
+
+async function pushSyncNow() {
+  if (!pushEnabled() || !getSession() || !navigator.onLine || !pushSupported() || Notification.permission !== 'granted') return;
+  try {
+    const sub = await ensureSub();
+    await workerJson('/push/sync', 'POST', pushPayload(sub));
+    push.msg = '';
+  } catch (e) {
+    if (e.code === 'AUTH') handleSessionLost();
+    else push.msg = e.message;
+  }
+}
+
+function schedulePushSync(delay = 2500) {
+  if (!pushEnabled()) return;
+  clearTimeout(push.timer);
+  push.timer = setTimeout(pushSyncNow, delay);
+}
+
+async function enablePush() {
+  if (!pushSupported()) throw new Error('This browser does not support push notifications');
+  if (!getSession()) throw new Error('Sign in first');
+  const perm = await Notification.requestPermission();
+  if (perm !== 'granted') throw new Error('Notifications are blocked for this site');
+  const sub = await ensureSub();
+  await workerJson('/push/sync', 'POST', pushPayload(sub));
+  localStorage.setItem(K_PUSH, '1');
+}
+
+async function disablePush() {
+  const reg = await navigator.serviceWorker.ready;
+  const sub = await reg.pushManager.getSubscription();
+  if (sub) {
+    try {
+      await workerJson('/push/unsubscribe', 'POST', { endpoint: sub.endpoint });
+    } catch (e) {}
+    await sub.unsubscribe();
+  }
+  localStorage.removeItem(K_PUSH);
+}
+
+async function testPush() {
+  const reg = await navigator.serviceWorker.ready;
+  const sub = await reg.pushManager.getSubscription();
+  if (!sub) throw new Error('This device is not subscribed');
+  await workerJson('/push/sync', 'POST', pushPayload(sub));
+  const r = await workerJson('/push/test', 'POST', { endpoint: sub.endpoint });
+  if (!r.ok) throw new Error('Push service answered ' + r.status);
+}
 const ui = {
   view: 'today',
   activeId: null,
   cal: new Date(new Date().getFullYear(), new Date().getMonth(), 1),
   calSel: null,
+  q: '',
+  jf: '',
   flashId: null,
   authError: ''
 };
@@ -791,8 +919,18 @@ let form = null;
 const NAV = [
   { v: 'today', i: 'home', l: 'Today' },
   { v: 'calendar', i: 'calendar', l: 'Calendar' },
+  { v: 'journal', i: 'book', l: 'Journal' },
   { v: 'shop', i: 'bag', l: 'Shop' },
   { v: 'stats', i: 'chart', l: 'Insights' }
+];
+
+const STYLES = [
+  { id: 'obsidian', name: 'Obsidian', note: 'Gold on black', d: ['#0a0b0f', '#14161e', '#e9c27b'], l: ['#f5f2ec', '#ffffff', '#b8802c'] },
+  { id: 'aurora', name: 'Aurora', note: 'Indigo night', d: ['#080a1a', '#11142b', '#9db8ff'], l: ['#eef0fb', '#ffffff', '#4f5bd5'] },
+  { id: 'forest', name: 'Forest', note: 'Soft sage', d: ['#0b120e', '#121b16', '#8fdca9'], l: ['#f0f4ec', '#ffffff', '#2f8f5b'] },
+  { id: 'sunrise', name: 'Sunrise', note: 'Warm coral', d: ['#140c0b', '#1e1311', '#ffa27a'], l: ['#fff3ec', '#ffffff', '#d9482a'] },
+  { id: 'graphite', name: 'Graphite', note: 'Mono minimal', d: ['#0c0c0d', '#141415', '#f2f2f7'], l: ['#f2f2f4', '#ffffff', '#1c1c1e'] },
+  { id: 'rose', name: 'Rose', note: 'Blush glow', d: ['#120a10', '#1c1119', '#ff8fb0'], l: ['#fdf0f4', '#ffffff', '#c42a62'] }
 ];
 
 const getHabit = (id) => state.habits.find((h) => h.id === id);
@@ -855,7 +993,7 @@ function renderChrome() {
   const tabs = $('#tabs');
   if (tabs) {
     const tab = (n) => `<button class="tab ${ui.view === n.v ? 'active' : ''}" data-act="nav" data-v="${n.v}">${ic(n.i)}<span>${n.l}</span></button>`;
-    tabs.innerHTML = tab(NAV[0]) + tab(NAV[1]) + `<button class="tab-add" data-act="add" aria-label="Add habit">${ic('plus')}</button>` + tab(NAV[2]) + tab(NAV[3]);
+    tabs.innerHTML = tab(NAV[0]) + tab(NAV[1]) + `<button class="tab-add" data-act="add" aria-label="Add habit">${ic('plus')}</button>` + tab(NAV[2]) + tab(NAV[4]);
   }
   const banner = $('#banner');
   if (banner) {
@@ -882,10 +1020,11 @@ function habitMeta(h) {
     return `<span class="streak">${ic('shield', 'sm')}${n} day${n === 1 ? '' : 's'} clean</span>`;
   }
   const s = streakOf(h);
+  const noted = h.notes[t] ? `<span class="noted" title="Note today">${ic('book', 'sm')}</span>` : '';
   let extra = TYPES[h.type].label;
   if (h.type === 'multi') extra = `${repsOf(h, t)}/${h.dailyTarget} today`;
   else if (h.type === 'weekly') extra = `${weekCount(h, new Date())}/${h.weeklyGoal} this week`;
-  return `<span class="streak">${ic('flame', 'sm')}${s}${h.type === 'weekly' ? ' wk' : ' d'}</span><i class="sep"></i><span>${esc(extra)}</span>`;
+  return `<span class="streak">${ic('flame', 'sm')}${s}${h.type === 'weekly' ? ' wk' : ' d'}</span><i class="sep"></i><span>${esc(extra)}</span>${noted}`;
 }
 
 function habitAction(h) {
@@ -940,6 +1079,7 @@ function viewToday() {
   }
   const regular = state.habits.filter((h) => h.type !== 'break');
   const quits = state.habits.filter((h) => h.type === 'break');
+  const recentNotes = allNotes().slice(0, 3);
   const msg = total === 0 ? 'Nothing scheduled' : done === total ? 'All done for today' : `${done} of ${total} complete`;
   return `
     <div class="page-head">
@@ -960,7 +1100,8 @@ function viewToday() {
       <section class="card week" aria-label="Last 7 days">${week.join('')}</section>
     </div>
     ${regular.length ? `<div class="section-title"><span class="eyebrow">Habits</span></div><div class="list cols">${regular.map(habitCard).join('')}</div>` : ''}
-    ${quits.length ? `<div class="section-title"><span class="eyebrow">Quitting</span></div><div class="list cols">${quits.map(habitCard).join('')}</div>` : ''}`;
+    ${quits.length ? `<div class="section-title"><span class="eyebrow">Quitting</span></div><div class="list cols">${quits.map(habitCard).join('')}</div>` : ''}
+    ${recentNotes.length ? `<div class="section-title"><span class="eyebrow">Recent notes</span><button class="link small" data-act="nav" data-v="journal">See all</button></div><div class="list">${recentNotes.map((n) => noteCard(n, '')).join('')}</div>` : ''}`;
 }
 
 function monthTitle(d) {
@@ -997,7 +1138,7 @@ function viewCalendar() {
       .filter((h) => appliesOn(h, ui.calSel))
       .map((h) => {
         const s = dayStatus(h, ui.calSel);
-        return `<div class="day-row" style="--c:${h.color}"><span class="tile" style="width:36px;height:36px;font-size:18px;border-radius:12px">${esc(h.emoji)}</span><span class="habit-name">${esc(h.name)}</span><span class="st ${s.c}">${esc(s.t)}</span></div>`;
+        return `<div class="day-row" style="--c:${h.color}"><span class="tile" style="width:36px;height:36px;font-size:18px;border-radius:12px">${esc(h.emoji)}</span><span class="habit-name">${esc(h.name)}</span><span class="st ${s.c}">${esc(s.t)}</span>${h.notes[ui.calSel] ? `<p class="day-note">${esc(h.notes[ui.calSel])}</p>` : ''}</div>`;
       })
       .join('');
     detail = `<div class="eyebrow" style="margin-top:20px">${esc(parseDay(ui.calSel).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' }))}</div><div class="day-list">${rows || '<div class="small muted">No habits existed on this day.</div>'}</div>`;
@@ -1012,7 +1153,7 @@ function viewCalendar() {
       </div>
       <div class="dow">${DOW.map((x) => `<span>${x.charAt(0)}</span>`).join('')}</div>
       <div class="grid7">${cells}</div>
-      <div class="legend"><span>Less</span><i></i><i style="background:rgba(233,194,123,.2)"></i><i style="background:rgba(233,194,123,.4)"></i><i style="background:rgba(233,194,123,.7)"></i><i style="background:linear-gradient(135deg,#f4d9a0,#c8954a)"></i><span>More</span></div>
+      <div class="legend"><span>Less</span><i></i><i class="l1"></i><i class="l2"></i><i class="l3"></i><i class="l4"></i><span>More</span></div>
       ${detail}
     </section>`;
 }
@@ -1088,6 +1229,7 @@ function viewStats() {
         <div class="card tile-stat"><b class="num">${rate}%</b><span>30 day rate</span></div>
       </div>
       <section class="card pad"><div class="eyebrow">Last 7 days</div><div class="bars">${bars}</div></section>
+      <button class="card pad row between" style="width:100%;text-align:left" data-act="nav" data-v="shop"><span class="row">${ic('bag')}<b>Spend coins in the Shop</b></span>${ic('right')}</button>
       ${state.habits.length ? `<section class="card pad"><div class="eyebrow">Top streaks</div><div class="rank">${rank}</div></section>` : ''}
     </div>`;
 }
@@ -1145,11 +1287,11 @@ function viewHabit() {
     const cls = h.type === 'break' ? (applies && ds <= t ? 'st-' + s.k : '') : 'st-' + s.k;
     cells += `<button class="cell ${s.k === 'none' ? '' : cls} ${ds === t ? 'is-today' : ''} ${ds > t ? 'future' : ''}" style="--c:${h.color}" data-act="day" data-d="${ds}" aria-label="${ds}">${d}${h.notes[ds] ? '<i class="note-dot"></i>' : ''}</button>`;
   }
-  const recent = Object.keys(h.notes)
+  const pastNotes = Object.keys(h.notes)
     .filter((d) => h.notes[d] && d !== t)
     .sort()
-    .reverse()
-    .slice(0, 4);
+    .reverse();
+  const recent = pastNotes.slice(0, 6);
   const todayNote = h.notes[t];
   return `
     <div class="detail-top">
@@ -1183,18 +1325,83 @@ function viewHabit() {
           <div class="grid7">${cells}</div>
         </section>
         <section class="card pad stack">
-          <div class="row between"><span class="eyebrow">${ic('book', 'sm')} Today's note</span><button class="btn sm" data-act="day" data-d="${t}">${todayNote ? 'Edit' : 'Write'}</button></div>
+          <div class="row between"><span class="eyebrow">${ic('book', 'sm')} Notes</span><button class="btn sm" data-act="day" data-d="${t}">${todayNote ? 'Edit' : 'Write'}</button></div>
           <div class="note-box ${todayNote ? '' : 'empty-note'}">${todayNote ? esc(todayNote) : 'Nothing written yet. Capture how it felt.'}</div>
-          ${recent.map((d) => `<div class="entry"><b>${esc(parseDay(d).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }))}</b><p>${esc(h.notes[d])}</p></div>`).join('')}
+          ${recent.map((d) => noteCard({ h, d, text: String(h.notes[d]) }, '')).join('')}
+          ${pastNotes.length > 6 ? `<button class="btn sm" data-act="jf" data-id="${id}">All ${pastNotes.length + (todayNote ? 1 : 0)} notes in Journal</button>` : ''}
         </section>
       </div>
+    </div>`;
+}
+
+function allNotes() {
+  const out = [];
+  state.habits.forEach((h) => {
+    Object.keys(h.notes).forEach((d) => {
+      const text = String(h.notes[d] || '');
+      if (text.trim()) out.push({ h, d, text });
+    });
+  });
+  out.sort((a, b) => (a.d < b.d ? 1 : a.d > b.d ? -1 : a.h.name < b.h.name ? -1 : 1));
+  return out;
+}
+
+function hl(text, q) {
+  const e = esc(text);
+  if (!q || q.length < 2 || /^(amp|lt|gt|quot|39|#39)$/i.test(q)) return e;
+  const eq = esc(q).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return e.replace(new RegExp(eq, 'gi'), (m) => `<mark>${m}</mark>`);
+}
+
+function noteCard(n, q) {
+  const dt = parseDay(n.d);
+  return `<button class="jentry" style="--c:${n.h.color}" data-act="note-open" data-id="${esc(n.h.id)}" data-d="${n.d}">
+    <div class="jhead"><span>${esc(dt.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' }))}</span><span class="tag">${esc(n.h.emoji)} ${esc(n.h.name)}</span></div>
+    <p>${hl(n.text, q)}</p>
+  </button>`;
+}
+
+function journalListHtml() {
+  const q = ui.q.trim().toLowerCase();
+  let items = allNotes();
+  if (ui.jf) items = items.filter((n) => n.h.id === ui.jf);
+  if (q) items = items.filter((n) => n.text.toLowerCase().includes(q) || n.h.name.toLowerCase().includes(q));
+  if (!items.length) {
+    return `<div class="empty card" style="padding:40px 20px">${ic('book', 'xl')}<h2>${q || ui.jf ? 'No matching notes' : 'No notes yet'}</h2><p>${q || ui.jf ? 'Try a different search or filter.' : 'Open any habit and write a note about how it went. Everything you write appears here.'}</p></div>`;
+  }
+  let html = '';
+  let month = '';
+  items.forEach((n) => {
+    const key = n.d.slice(0, 7);
+    if (key !== month) {
+      month = key;
+      html += `<div class="eyebrow jmonth">${esc(parseDay(n.d).toLocaleDateString('en-US', { month: 'long', year: 'numeric' }))}</div>`;
+    }
+    html += noteCard(n, q);
+  });
+  return html;
+}
+
+function viewJournal() {
+  if (!state.habits.length) return emptyState();
+  const all = allNotes();
+  const withNotes = state.habits.filter((h) => all.some((n) => n.h.id === h.id));
+  return `
+    <div class="page-head" style="display:flex;align-items:flex-end;justify-content:space-between;gap:12px">
+      <div><h1>Journal</h1><p>${all.length} note${all.length === 1 ? '' : 's'} across ${withNotes.length} habit${withNotes.length === 1 ? '' : 's'}</p></div>
+      <button class="btn gold sm" data-act="note-new">${ic('plus', 'sm')} New note</button>
+    </div>
+    <div class="stack">
+      <div class="search">${ic('search')}<input id="jq" class="input" type="search" placeholder="Search notes" value="${esc(ui.q)}" autocomplete="off"></div>
+      ${withNotes.length ? `<div class="jfilter"><button class="jchip ${ui.jf ? '' : 'sel'}" data-act="jf" data-id="">All</button>${withNotes.map((h) => `<button class="jchip ${ui.jf === h.id ? 'sel' : ''}" data-act="jf" data-id="${esc(h.id)}">${esc(h.emoji)} ${esc(h.name)}</button>`).join('')}</div>` : ''}
+      <div id="jlist" class="list">${journalListHtml()}</div>
     </div>`;
 }
 
 function render() {
   const el = $('#view');
   if (!el) return;
-  const fn = { today: viewToday, calendar: viewCalendar, shop: viewShop, stats: viewStats, habit: viewHabit }[ui.view] || viewToday;
+  const fn = { today: viewToday, calendar: viewCalendar, journal: viewJournal, shop: viewShop, stats: viewStats, habit: viewHabit }[ui.view] || viewToday;
   el.innerHTML = fn();
   renderChrome();
   ui.flashId = null;
@@ -1296,7 +1503,7 @@ function openEditor(id) {
     <div id="fExtra"></div>
     <div class="field"><label for="fGoal">Mastery goal (days)</label><input id="fGoal" class="input" type="number" inputmode="numeric" min="1" max="3650" value="${h ? h.goal : 60}"></div>
     <div class="group" style="padding:14px 16px">
-      <div class="row between"><div><b>Daily reminder</b><div class="small muted">Notifies while the app is open</div></div><button type="button" id="fRem" class="switch" role="switch" aria-checked="${form.reminder}" data-act="toggle-rem" aria-label="Reminder"></button></div>
+      <div class="row between"><div><b>Daily reminder</b><div class="small muted">${pushEnabled() ? 'Push notification at this time' : 'Notifies while the app is open'}</div></div><button type="button" id="fRem" class="switch" role="switch" aria-checked="${form.reminder}" data-act="toggle-rem" aria-label="Reminder"></button></div>
       <input id="fTime" class="input" type="time" value="${h ? h.reminder.time : '09:00'}" style="margin-top:12px">
     </div>
     <div class="row">
@@ -1353,12 +1560,23 @@ function themePref() {
   }
 }
 
+function styleId() {
+  try {
+    const s = localStorage.getItem(K_STYLE);
+    return STYLES.some((x) => x.id === s) ? s : 'obsidian';
+  } catch (e) {
+    return 'obsidian';
+  }
+}
+
 function applyTheme() {
   const p = themePref();
   const dark = p === 'dark' || (p === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
-  document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+  const root = document.documentElement;
+  root.setAttribute('data-theme', dark ? 'dark' : 'light');
+  root.setAttribute('data-style', styleId());
   const m = $('meta[name="theme-color"]');
-  if (m) m.setAttribute('content', dark ? '#0a0b0f' : '#f5f2ec');
+  if (m) m.setAttribute('content', getComputedStyle(root).getPropertyValue('--bg').trim() || (dark ? '#0a0b0f' : '#f5f2ec'));
 }
 
 function updateRowHtml() {
@@ -1398,20 +1616,39 @@ function settingsHtml() {
   } else if (!isStandalone() && /iphone|ipad|ipod/i.test(navigator.userAgent)) {
     install = `<div class="item-row">${ic('phone')}<span class="grow">Install app<small>Tap Share, then Add to Home Screen</small></span></div>`;
   }
+  const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  const pushOn = pushEnabled() && perm === 'granted';
+  let pushRow = '';
+  if (!pushSupported()) {
+    pushRow = `<div class="item-row">${ic('bell')}<span class="grow">Push reminders<small>${isIos && !isStandalone() ? 'On iPhone, add Trailmark to your Home Screen first' : 'Not supported in this browser'}</small></span></div>`;
+  } else if (!signed) {
+    pushRow = `<div class="item-row">${ic('bell')}<span class="grow">Push reminders<small>Sign in to enable reminders that work when the app is closed</small></span></div>`;
+  } else if (pushOn) {
+    pushRow = `<div class="item-row">${ic('bell')}<span class="grow">Push reminders<small>On. Delivered even when the app is closed${push.msg ? ' · ' + esc(push.msg) : ''}</small></span><span class="push-row"><button class="btn sm" data-act="push-test"${push.busy ? ' disabled' : ''}>Test</button><button class="btn sm" data-act="push-off"${push.busy ? ' disabled' : ''}>Off</button></span></div>`;
+  } else {
+    pushRow = `<div class="item-row">${ic('bell')}<span class="grow">Push reminders<small>${push.msg ? esc(push.msg) : isIos && !isStandalone() ? 'Add to Home Screen first, then enable' : 'Get a nudge at each habit\'s reminder time, even when the app is closed'}</small></span><button class="btn gold sm" data-act="push-on"${push.busy ? ' disabled' : ''}>Enable</button></div>`;
+  }
   const notif =
-    perm === 'unsupported'
+    perm === 'unsupported' || pushOn
       ? ''
       : `<div class="item-row">${ic('bell')}<span class="grow">Reminders<small>${perm === 'granted' ? 'Allowed. They fire while the app is open.' : perm === 'denied' ? 'Blocked in browser settings' : 'Not enabled yet'}</small></span>${perm === 'default' ? '<button class="btn sm" data-act="enable-notif">Allow</button>' : ''}</div>`;
   return `
     <div class="sheet-head"><h2>Settings</h2><button class="btn-icon" data-act="close-sheet" aria-label="Close">${ic('x')}</button></div>
     ${account}
     <div class="group sync-card" style="margin-bottom:20px"><i class="sync-dot ${sv.k}"></i><div class="grow"><b>${esc(sv.label)}</b><div class="small muted">${esc(sv.detail)}</div></div>${signed ? `<button class="btn-icon" data-act="sync-now" aria-label="Sync now">${ic('refresh', spin ? 'spin' : '')}</button>` : ''}</div>
+    <div class="eyebrow group-title">Style</div>
+    <div class="styles">
+      ${STYLES.map((s) => {
+        const c = document.documentElement.getAttribute('data-theme') === 'dark' ? s.d : s.l;
+        return `<button class="style-opt ${styleId() === s.id ? 'sel' : ''}" data-act="style" data-v="${s.id}" aria-label="${esc(s.name)} style"><span class="style-prev" style="background:${c[0]}"><i style="background:${c[1]}"></i><b style="background:${c[2]}"></b></span><span>${esc(s.name)}<small>${esc(s.note)}</small></span></button>`;
+      }).join('')}
+    </div>
     <div class="eyebrow group-title">Appearance</div>
     <div class="seg" style="margin-bottom:20px">
       ${[['system', 'auto', 'Auto'], ['dark', 'moon', 'Dark'], ['light', 'sun', 'Light']].map((x) => `<button class="${pref === x[0] ? 'sel' : ''}" data-act="theme" data-v="${x[0]}">${ic(x[1])}${x[2]}</button>`).join('')}
     </div>
     <div class="eyebrow group-title">App</div>
-    <div class="group">${install}${notif}${updateRowHtml()}</div>
+    <div class="group">${install}${pushRow}${notif}${updateRowHtml()}</div>
     <div class="eyebrow group-title">Data</div>
     <div class="group">
       <button class="item-row" data-act="export">${ic('download')}<span class="grow">Download backup<small>JSON file with every habit</small></span></button>
@@ -1824,6 +2061,73 @@ const handlers = {
       render();
     });
   },
+  jf: (el) => {
+    ui.jf = el.dataset.id || '';
+    if (ui.view !== 'journal') go('journal');
+    else render();
+  },
+  'note-open': (el) => {
+    ui.activeId = el.dataset.id;
+    openDay(el.dataset.d);
+  },
+  'note-new': () => {
+    if (state.habits.length === 1) {
+      ui.activeId = state.habits[0].id;
+      openDay(todayStr());
+      return;
+    }
+    pickHabit('Note for…', state.habits, (h) => {
+      ui.activeId = h.id;
+      openDay(todayStr());
+    });
+  },
+  style: (el) => {
+    try {
+      localStorage.setItem(K_STYLE, el.dataset.v);
+    } catch (e) {}
+    applyTheme();
+    haptic(8);
+    renderSettings();
+  },
+  'push-on': async () => {
+    push.busy = true;
+    push.msg = '';
+    renderSettings();
+    try {
+      await enablePush();
+      toast('Push reminders are on');
+    } catch (e) {
+      if (e.code === 'AUTH') handleSessionLost();
+      else push.msg = e.message;
+    }
+    push.busy = false;
+    renderSettings();
+  },
+  'push-off': async () => {
+    push.busy = true;
+    renderSettings();
+    try {
+      await disablePush();
+      toast('Push reminders are off');
+    } catch (e) {
+      push.msg = e.message;
+    }
+    push.busy = false;
+    renderSettings();
+  },
+  'push-test': async () => {
+    push.busy = true;
+    renderSettings();
+    try {
+      await testPush();
+      toast('Test sent. It should arrive in a moment.');
+    } catch (e) {
+      push.msg = e.message;
+      toast(e.message);
+    }
+    push.busy = false;
+    renderSettings();
+  },
   theme: (el) => {
     try {
       localStorage.setItem(K_THEME, el.dataset.v);
@@ -1933,6 +2237,13 @@ function boot() {
     const fn = handlers[el.dataset.act];
     if (fn) fn(el, e);
   });
+  document.addEventListener('input', (e) => {
+    if (e.target && e.target.id === 'jq') {
+      ui.q = e.target.value;
+      const l = $('#jlist');
+      if (l) l.innerHTML = journalListHtml();
+    }
+  });
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && sheets.length) closeSheet();
     if (e.key === 'Enter' && e.target && e.target.id === 'fName') saveEditor();
@@ -1969,6 +2280,7 @@ function boot() {
   }, 1800000);
   setTimeout(checkForUpdate, 4000);
   setTimeout(checkReminders, 2000);
+  schedulePushSync(2500);
 }
 
 boot();
