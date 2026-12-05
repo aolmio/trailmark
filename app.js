@@ -1647,12 +1647,15 @@ function dayStatus(h, d) {
 function heatmapHtml(h) {
   const today = new Date();
   today.setHours(0, 0, 0, 0);
-  const start = addDays(startOfWeek(today), -52 * 7);
+  const created = startOfWeek(parseDay(createdDay(h)));
+  const span = Math.round((startOfWeek(today) - created) / (7 * 86400000)) + 1;
+  const W = clamp(span, 22, 53);
+  const start = addDays(startOfWeek(today), -(W - 1) * 7);
   const t = todayStr();
   let cells = '';
   let months = '';
   let lastM = -1;
-  for (let w = 0; w < 53; w++) {
+  for (let w = 0; w < W; w++) {
     const ws = addDays(start, w * 7);
     if (ws.getMonth() !== lastM && ws.getDate() <= 7) {
       lastM = ws.getMonth();
@@ -1673,7 +1676,7 @@ function heatmapHtml(h) {
       cells += `<i class="hy-${s.k}" title="${ds}"></i>`;
     }
   }
-  return `<div class="hy-wrap" style="--c:${h.color}"><div class="hy-months">${months}</div><div class="hy">${cells}</div></div>`;
+  return `<div class="hy-wrap" style="--c:${h.color}"><div class="hy-months" style="grid-template-columns:repeat(${W},12px)">${months}</div><div class="hy">${cells}</div></div>`;
 }
 
 function viewCalendar() {
@@ -1882,7 +1885,7 @@ function viewHabit() {
         <div class="bar-line" style="margin-top:10px;height:8px"><i style="width:${goalPct}%"></i></div>
       </section>
       <section class="card pad">
-        <div class="row between"><span class="eyebrow">Past year</span><span class="small muted num">${totalWins(h)} wins</span></div>
+        <div class="row between"><span class="eyebrow">Activity</span><span class="small muted num">${totalWins(h)} wins</span></div>
         ${heatmapHtml(h)}
       </section>
       ${h.type === 'break' ? '' : `<section class="card pad"><div class="eyebrow">Milestones</div><div class="miles">${(h.type === 'weekly' ? WEEK_MILESTONES : MILESTONES).map((m) => `<span class="mile ${h.milestones.includes(m) ? 'on' : ''}">${ic('trophy', 'sm')}${m}${h.type === 'weekly' ? ' wk' : ' d'}</span>`).join('')}</div></section>`}
