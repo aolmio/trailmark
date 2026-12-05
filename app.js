@@ -806,7 +806,7 @@ function totalWins(h) {
 
 function countsToday(h, t) {
   if (h.archived || h.type === 'break' || h.log[t] === 'skip') return false;
-  if (h.type === 'weekly') return isCredited(h, t) || weekCount(h, new Date()) < h.weeklyGoal;
+  if (h.type === 'weekly') return isCredited(h, t) || weekCount(h, parseDay(t)) < h.weeklyGoal;
   return isScheduled(h, t) || isCredited(h, t);
 }
 
@@ -847,8 +847,11 @@ function levelInfo() {
   return { level, xp, into, next: XP_PER_LEVEL, pct: Math.round((into / XP_PER_LEVEL) * 100) };
 }
 
+const viewDate = () => (ui.day && ui.day < todayStr() ? ui.day : todayStr());
+
 function setLog(h, d, val) {
   const now = Date.now();
+  if (d < createdDay(h)) h.createdAt = new Date(d + 'T12:00:00').toISOString();
   if (val === undefined || val === null) delete h.log[d];
   else h.log[d] = val;
   h.logTs[d] = now;
@@ -900,8 +903,8 @@ function toggleDay(h, d) {
   return { on, prev: v };
 }
 
-function adjustReps(h, dir) {
-  const d = todayStr();
+function adjustReps(h, dir, d) {
+  d = d || todayStr();
   const prev = h.log[d];
   const cur = repsOf(h, d);
   const next = Math.max(0, cur + dir);
@@ -1381,6 +1384,7 @@ const ui = {
   reorder: false
 };
 let undoFn = null;
+ui.day = null;
 const upd = { state: 'idle', latest: '', checkedAt: 0 };
 let installPrompt = null;
 let swReg = null;
@@ -1493,7 +1497,7 @@ function daysLabel(h) {
 }
 
 function habitMeta(h) {
-  const t = todayStr();
+  const t = viewDate();
   if (h.type === 'break') {
     const n = breakStreak(h);
     return `<span class="streak">${ic('shield', 'sm')}${n} day${n === 1 ? '' : 's'} clean</span>`;
@@ -1501,15 +1505,15 @@ function habitMeta(h) {
   const s = streakOf(h);
   const noted = h.notes[t] ? `<span class="noted" title="Note today">${ic('book', 'sm')}</span>` : '';
   let extra = TYPES[h.type].label;
-  if (h.log[t] === 'skip') extra = 'Skipped today';
-  else if (h.type === 'multi') extra = `${repsOf(h, t)}/${h.dailyTarget} today`;
-  else if (h.type === 'weekly') extra = `${weekCount(h, new Date())}/${h.weeklyGoal} this week`;
+  if (h.log[t] === 'skip') extra = t === todayStr() ? 'Skipped today' : 'Skipped';
+  else if (h.type === 'multi') extra = `${repsOf(h, t)}/${h.dailyTarget} ${t === todayStr() ? 'today' : 'that day'}`;
+  else if (h.type === 'weekly') extra = `${weekCount(h, parseDay(t))}/${h.weeklyGoal} ${t === todayStr() ? 'this week' : 'that week'}`;
   else if (daysLabel(h)) extra = daysLabel(h);
   return `<span class="streak">${ic('flame', 'sm')}${s}${h.type === 'weekly' ? ' wk' : ' d'}</span><i class="sep"></i><span>${esc(extra)}</span>${noted}`;
 }
 
 function habitAction(h) {
-  const t = todayStr();
+  const t = viewDate();
   const id = esc(h.id);
   if (h.log[t] === 'skip') {
     return `<button class="check skip" data-act="skip" data-id="${id}" aria-label="Undo skip">${ic('skip')}</button>`;
@@ -1530,7 +1534,7 @@ function habitAction(h) {
 }
 
 function habitCard(h, grp, rest) {
-  const t = todayStr();
+  const t = viewDate();
   const skipped = h.log[t] === 'skip';
   const done = h.type === 'break' ? !h.log[t] : isCredited(h, t) && !skipped;
   let mv = '';
@@ -1557,7 +1561,8 @@ function habitGroup(label, list) {
 function viewToday() {
   const act = live();
   if (!act.length) return state.habits.length ? archivedOnly() : emptyState();
-  const t = todayStr();
+  const t = viewDate();
+  const isToday = t === todayStr();
   let total = 0;
   let done = 0;
   act.forEach((h) => {
@@ -1572,8 +1577,9 @@ function viewToday() {
   const week = [];
   for (let i = 6; i >= 0; i--) {
     const d = addDays(new Date(), -i);
-    const r = Math.round(dayRatio(fmt(d)) * 100);
-    week.push(`<div class="wk ${i === 0 ? 'today' : ''}"><span>${DOW[d.getDay()].charAt(0)}</span><div class="wk-ring" style="--p:${r}"><span>${d.getDate()}</span></div></div>`);
+    const ds = fmt(d);
+    const r = Math.round(dayRatio(ds) * 100);
+    week.push(`<button class="wk ${i === 0 ? 'today' : ''} ${ds === t ? 'sel' : ''}" data-act="day-set" data-d="${ds}" aria-label="${ds}"><span>${DOW[d.getDay()].charAt(0)}</span><div class="wk-ring" style="--p:${r}"><span>${d.getDate()}</span></div></button>`);
   }
   const isRest = (h) => h.type !== 'break' && h.log[t] !== 'skip' && !countsToday(h, t) && !isCredited(h, t);
   const regular = act.filter((h) => h.type !== 'break' && !isRest(h));
@@ -1595,8 +1601,12 @@ function viewToday() {
   const dow = new Date().getDay();
   return `
     <div class="page-head">
-      <div class="eyebrow">${esc(new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' }))}</div>
-      <h1 style="margin-top:6px">${greeting()}${name ? ', ' + esc(name) : ''}</h1>
+      <div class="daynav">
+        <button class="btn-icon" data-act="day-shift" data-dir="-1" aria-label="Previous day">${ic('left')}</button>
+        <button class="daynav-label" data-act="day-today">${esc(parseDay(t).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' }))}${isToday ? '' : '<small>Tap for today</small>'}</button>
+        <button class="btn-icon" data-act="day-shift" data-dir="1" aria-label="Next day"${isToday ? ' disabled' : ''}>${ic('right')}</button>
+      </div>
+      <h1 style="margin-top:10px">${isToday ? greeting() + (name ? ', ' + esc(name) : '') : esc(dayWord(t))}</h1>
     </div>
     <div class="stack">
       <section class="card hero">
@@ -1617,6 +1627,13 @@ function viewToday() {
     ${habitGroup('Quitting', quits)}
     ${restHtml}
     ${!ui.reorder && recentNotes.length ? `<div class="section-title"><span class="eyebrow">Recent notes</span><button class="link small" data-act="nav" data-v="journal">See all</button></div><div class="list">${recentNotes.map((n) => noteCard(n, '')).join('')}</div>` : ''}`;
+}
+
+function dayWord(ds) {
+  const diff = dayNum(todayStr()) - dayNum(ds);
+  if (diff === 1) return 'Yesterday';
+  if (diff < 7) return diff + ' days ago';
+  return 'Catching up';
 }
 
 function archivedOnly() {
@@ -2153,7 +2170,7 @@ function openDay(ds) {
   if (!h) return;
   const t = todayStr();
   const s = dayStatus(h, ds);
-  const canLog = ds <= t && appliesOn(h, ds);
+  const canLog = ds <= t;
   const skipped = h.log[ds] === 'skip';
   const body = `
     <div class="sheet-head"><h2>${esc(parseDay(ds).toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' }))}</h2><button class="btn-icon" data-act="close-sheet" aria-label="Close">${ic('x')}</button></div>
@@ -2423,7 +2440,7 @@ function burstAt(el, count) {
 }
 
 function allDone() {
-  const t = todayStr();
+  const t = viewDate();
   let total = 0;
   let done = 0;
   live().forEach((h) => {
@@ -2631,9 +2648,9 @@ function afterCompletion(el, flashOn, h, undo) {
   if (allDone()) {
     haptic([20, 40, 20]);
     sparks(window.innerWidth / 2, window.innerHeight / 3, 46);
-    toast('Everything done today', undo);
+    toast(viewDate() === todayStr() ? 'Everything done today' : 'Everything done that day', undo);
   } else if (h.type !== 'break') toast(`+${XP_REP} XP · +${COIN_REP} coins`, undo);
-  if (h.type !== 'break' && quickNoteOn() && !m) setTimeout(() => openQuickNote(h, todayStr()), 450);
+  if (h.type !== 'break' && quickNoteOn() && !m) setTimeout(() => openQuickNote(h, viewDate()), 450);
 }
 
 function undoTo(h, d, prev) {
@@ -2662,20 +2679,20 @@ const handlers = {
   toggle: (el) => {
     const h = getHabit(el.dataset.id);
     if (!h) return;
-    const t = todayStr();
+    const t = viewDate();
     const r = toggleDay(h, t);
     ui.flashId = h.id;
     haptic(12);
     const undo = undoTo(h, t, r.prev);
-    if (h.type === 'break' && h.log[t]) toast('Slip logged. Tomorrow is a fresh start.', undo);
+    if (h.type === 'break' && h.log[t]) toast(t === todayStr() ? 'Slip logged. Tomorrow is a fresh start.' : 'Slip logged', undo);
     else afterCompletion(el, r.on, h, undo);
     render();
   },
   plus: (el) => {
     const h = getHabit(el.dataset.id);
     if (!h) return;
-    const t = todayStr();
-    const r = adjustReps(h, 1);
+    const t = viewDate();
+    const r = adjustReps(h, 1, t);
     ui.flashId = h.id;
     if (r.changed) {
       if (r.reached) afterCompletion(el, true, h, undoTo(h, t, r.prev));
@@ -2690,8 +2707,8 @@ const handlers = {
   minus: (el) => {
     const h = getHabit(el.dataset.id);
     if (!h) return;
-    const t = todayStr();
-    const r = adjustReps(h, -1);
+    const t = viewDate();
+    const r = adjustReps(h, -1, t);
     haptic(8);
     if (r.changed) toast('Removed one', undoTo(h, t, r.prev));
     render();
@@ -2805,11 +2822,11 @@ const handlers = {
   skip: (el) => {
     const h = getHabit(el.dataset.id);
     if (!h) return;
-    const t = todayStr();
+    const t = viewDate();
     const r = skipDay(h, t);
     ui.flashId = h.id;
     haptic(10);
-    toast(h.log[t] === 'skip' ? 'Skipped for today. Your streak is safe.' : 'Skip removed', undoTo(h, t, r.prev));
+    toast(h.log[t] === 'skip' ? (t === todayStr() ? 'Skipped for today. Your streak is safe.' : 'Day skipped. Your streak is safe.') : 'Skip removed', undoTo(h, t, r.prev));
     render();
   },
   'day-skip': (el) => {
@@ -2875,6 +2892,24 @@ const handlers = {
     toast(`Added ${n} habits`);
   },
   review: () => openReview(),
+  'day-set': (el) => {
+    const d = el.dataset.d;
+    ui.day = d >= todayStr() ? null : d;
+    haptic(8);
+    render();
+  },
+  'day-shift': (el) => {
+    const n = dayNum(viewDate()) + Number(el.dataset.dir);
+    const d = numToDay(n);
+    ui.day = d >= todayStr() ? null : d;
+    haptic(8);
+    render();
+  },
+  'day-today': () => {
+    if (!ui.day) return;
+    ui.day = null;
+    render();
+  },
   'review-save': () => {
     const text = ($('#fRv').value || '').trim().slice(0, 1000);
     const wk = weekKey();
