@@ -97,7 +97,19 @@ self.addEventListener('fetch', (event) => {
 });
 
 self.addEventListener('notificationclick', (event) => {
-  event.notification.close();
+  const n = event.notification;
+  const d = n.data || {};
+  n.close();
+  if (event.action === 'snooze' && d.u && d.s) {
+    event.waitUntil(
+      fetch(d.u + '/push/snooze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain' },
+        body: JSON.stringify({ token: d.s, mins: 30 })
+      }).catch(() => null)
+    );
+    return;
+  }
   event.waitUntil(
     (async () => {
       const list = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
@@ -116,13 +128,18 @@ self.addEventListener('push', (event) => {
   }
   const title = data.t || 'Trailmark';
   const body = data.b || 'Time to check in on your habits.';
-  event.waitUntil(
-    self.registration.showNotification(title, {
-      body,
-      tag: data.tag || 'trailmark',
-      icon: 'icon-192.png',
-      badge: 'icon-192.png',
-      renotify: true
-    })
-  );
+  const opts = {
+    body,
+    tag: data.tag || 'trailmark',
+    icon: 'icon-192.png',
+    badge: 'icon-192.png',
+    renotify: true,
+    data: { u: data.u || '', s: data.s || '' }
+  };
+  if (data.u && data.s) opts.actions = [{ action: 'snooze', title: 'Snooze 30 min' }, { action: 'open', title: 'Open' }];
+  const jobs = [self.registration.showNotification(title, opts)];
+  if (typeof data.bd === 'number' && self.navigator && 'setAppBadge' in self.navigator) {
+    jobs.push((data.bd > 0 ? self.navigator.setAppBadge(data.bd) : self.navigator.clearAppBadge()).catch(() => null));
+  }
+  event.waitUntil(Promise.all(jobs));
 });
