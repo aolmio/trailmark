@@ -1608,7 +1608,8 @@ function viewToday() {
       </div>
       <h1 style="margin-top:10px">${isToday ? greeting() + (name ? ', ' + esc(name) : '') : esc(dayWord(t))}</h1>
     </div>
-    <div class="stack">
+    <div class="today-grid">
+    <div class="today-rail stack">
       <section class="card hero">
         <div class="ring">${ringSvg(pct)}<div class="label num">${pct}%</div></div>
         <div class="grow">
@@ -1622,11 +1623,14 @@ function viewToday() {
       <section class="card week" aria-label="Last 7 days">${week.join('')}</section>
       <button class="card pad review-card ${dow === 0 || dow === 1 ? 'hot' : ''}" data-act="review">${ic('chart')}<span class="grow"><b>Weekly review</b><small>${ws.total ? ws.pct + '% of this week done' : 'Look back on your week'}</small></span>${ic('right')}</button>
     </div>
+    <div class="today-main">
     <div class="row between" style="margin-top:22px"><span></span><button class="link small" data-act="reorder">${ui.reorder ? 'Done' : 'Reorder'}</button></div>
     ${groups}
     ${habitGroup('Quitting', quits)}
     ${restHtml}
-    ${!ui.reorder && recentNotes.length ? `<div class="section-title"><span class="eyebrow">Recent notes</span><button class="link small" data-act="nav" data-v="journal">See all</button></div><div class="list">${recentNotes.map((n) => noteCard(n, '')).join('')}</div>` : ''}`;
+    ${!ui.reorder && recentNotes.length ? `<div class="section-title"><span class="eyebrow">Recent notes</span><button class="link small" data-act="nav" data-v="journal">See all</button></div><div class="list">${recentNotes.map((n) => noteCard(n, '')).join('')}</div>` : ''}
+    </div>
+    </div>`;
 }
 
 function dayWord(ds) {
@@ -1666,7 +1670,7 @@ function heatmapHtml(h) {
   today.setHours(0, 0, 0, 0);
   const created = startOfWeek(parseDay(createdDay(h)));
   const span = Math.round((startOfWeek(today) - created) / (7 * 86400000)) + 1;
-  const W = clamp(span, 22, 53);
+  const W = clamp(span, 12, 53);
   const start = addDays(startOfWeek(today), -(W - 1) * 7);
   const t = todayStr();
   let cells = '';
@@ -1693,7 +1697,7 @@ function heatmapHtml(h) {
       cells += `<i class="hy-${s.k}" title="${ds}"></i>`;
     }
   }
-  return `<div class="hy-wrap" style="--c:${h.color}"><div class="hy-months" style="grid-template-columns:repeat(${W},12px)">${months}</div><div class="hy">${cells}</div></div>`;
+  return `<div class="hy-wrap" style="--c:${h.color}"><div class="hy-months" style="grid-template-columns:repeat(${W},var(--hs,12px))">${months}</div><div class="hy">${cells}</div></div>`;
 }
 
 function viewCalendar() {
@@ -1709,22 +1713,24 @@ function viewCalendar() {
     const ds = `${y}-${pad(m + 1)}-${pad(d)}`;
     const r = dayRatio(ds);
     const lvl = r >= 1 ? 4 : r >= 0.66 ? 3 : r >= 0.33 ? 2 : r > 0 ? 1 : 0;
-    cells += `<button class="cell heat-${lvl} ${ds === t ? 'is-today' : ''} ${ds === ui.calSel ? 'sel' : ''} ${ds > t ? 'future' : ''}" data-act="cal-day" data-d="${ds}" aria-label="${ds}">${d}</button>`;
+    cells += `<button class="cell heat-${lvl} ${ds === t ? 'is-today' : ''} ${ds === (ui.calSel || (window.matchMedia('(min-width: 1000px)').matches ? t : '')) ? 'sel' : ''} ${ds > t ? 'future' : ''}" data-act="cal-day" data-d="${ds}" aria-label="${ds}">${d}</button>`;
   }
   let detail = '';
-  if (ui.calSel) {
+  const selDay = ui.calSel || (window.matchMedia('(min-width: 1000px)').matches ? t : '');
+  if (selDay) {
     const rows = live()
-      .filter((h) => appliesOn(h, ui.calSel))
+      .filter((h) => appliesOn(h, selDay))
       .map((h) => {
-        const s = dayStatus(h, ui.calSel);
-        return `<div class="day-row" style="--c:${h.color}"><span class="tile" style="width:36px;height:36px;font-size:18px;border-radius:12px">${esc(h.emoji)}</span><span class="habit-name">${esc(h.name)}</span><span class="st ${s.c}">${esc(s.t)}</span>${h.notes[ui.calSel] ? `<p class="day-note">${esc(h.notes[ui.calSel])}</p>` : ''}</div>`;
+        const s = dayStatus(h, selDay);
+        return `<div class="day-row" style="--c:${h.color}"><span class="tile" style="width:36px;height:36px;font-size:18px;border-radius:12px">${esc(h.emoji)}</span><span class="habit-name">${esc(h.name)}</span><span class="st ${s.c}">${esc(s.t)}</span>${h.notes[selDay] ? `<p class="day-note">${esc(h.notes[selDay])}</p>` : ''}</div>`;
       })
       .join('');
-    detail = `<div class="eyebrow" style="margin-top:20px">${esc(parseDay(ui.calSel).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' }))}</div><div class="day-list">${rows || '<div class="small muted">No habits existed on this day.</div>'}</div>`;
+    detail = `<div class="row between"><div class="eyebrow">${esc(parseDay(selDay).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' }))}</div>${selDay <= t ? `<button class="btn sm" data-act="cal-goto" data-d="${selDay}">Open day</button>` : ''}</div><div class="day-list">${rows || '<div class="small muted">No habits existed on this day.</div>'}</div>`;
   }
   return `
     <div class="page-head"><h1>Calendar</h1><p>Every day you showed up, at a glance.</p></div>
-    <section class="card pad">
+    <div class="cal-layout">
+    <section class="card pad cal-card">
       <div class="cal-head">
         <button class="btn-icon" data-act="cal-prev" aria-label="Previous month">${ic('left')}</button>
         <h3>${esc(monthTitle(ui.cal))}</h3>
@@ -1733,8 +1739,9 @@ function viewCalendar() {
       <div class="dow">${DOW.map((x) => `<span>${x.charAt(0)}</span>`).join('')}</div>
       <div class="grid7">${cells}</div>
       <div class="legend"><span>Less</span><i></i><i class="l1"></i><i class="l2"></i><i class="l3"></i><i class="l4"></i><span>More</span></div>
-      ${detail}
-    </section>`;
+    </section>
+    <section class="card pad cal-detail">${detail || '<div class="small muted">Select a day to see its habits.</div>'}</section>
+    </div>`;
 }
 
 function viewShop() {
@@ -1797,7 +1804,7 @@ function viewStats() {
     .join('');
   return `
     <div class="page-head"><h1>Insights</h1><p>How your consistency is building up.</p></div>
-    <div class="stack">
+    <div class="stack stats-stack">
       <section class="card lvl-card">
         <div class="badge">${ic('trophy', 'lg')}</div>
         <h2>Level ${lv.level}</h2>
@@ -1810,11 +1817,11 @@ function viewStats() {
         <div class="card tile-stat"><b class="num">${best}</b><span>Best live streak</span></div>
         <div class="card tile-stat"><b class="num">${rate}%</b><span>30 day rate</span></div>
       </div>
-      <section class="card pad"><div class="eyebrow">Last 7 days</div><div class="bars">${bars}</div></section>
-      <section class="card pad"><div class="row between"><span class="eyebrow">Badges</span><span class="small muted num">${badges.filter((b) => b.on).length}/${badges.length}</span></div><div class="badges">${badges.map((b) => `<div class="bdg ${b.on ? 'on' : ''}" title="${esc(b.desc)}"><span>${ic(b.icon)}</span><b>${esc(b.name)}</b><small>${esc(b.desc)}</small></div>`).join('')}</div></section>
-      <button class="card pad row between" style="width:100%;text-align:left" data-act="review"><span class="row">${ic('chart')}<b>Weekly review</b></span>${ic('right')}</button>
-      <button class="card pad row between" style="width:100%;text-align:left" data-act="nav" data-v="shop"><span class="row">${ic('bag')}<b>Spend coins in the Shop</b></span>${ic('right')}</button>
-      ${live().length ? `<section class="card pad"><div class="eyebrow">Top streaks</div><div class="rank">${rank}</div></section>` : ''}
+      <section class="card pad s-bars"><div class="eyebrow">Last 7 days</div><div class="bars">${bars}</div></section>
+      <section class="card pad s-badges"><div class="row between"><span class="eyebrow">Badges</span><span class="small muted num">${badges.filter((b) => b.on).length}/${badges.length}</span></div><div class="badges">${badges.map((b) => `<div class="bdg ${b.on ? 'on' : ''}" title="${esc(b.desc)}"><span>${ic(b.icon)}</span><b>${esc(b.name)}</b><small>${esc(b.desc)}</small></div>`).join('')}</div></section>
+      <button class="card pad row between s-review" style="width:100%;text-align:left" data-act="review"><span class="row">${ic('chart')}<b>Weekly review</b></span>${ic('right')}</button>
+      <button class="card pad row between s-shop" style="width:100%;text-align:left" data-act="nav" data-v="shop"><span class="row">${ic('bag')}<b>Spend coins in the Shop</b></span>${ic('right')}</button>
+      ${live().length ? `<section class="card pad s-top"><div class="eyebrow">Top streaks</div><div class="rank">${rank}</div></section>` : ''}
     </div>`;
 }
 
@@ -1884,7 +1891,7 @@ function viewHabit() {
       <button class="btn-icon" data-act="nav" data-v="today" aria-label="Back">${ic('back')}</button>
       <button class="btn sm" data-act="edit" data-id="${id}">${ic('edit', 'sm')} Edit</button>
     </div>
-    <div class="stack">
+    <div class="stack habit-stack">
       <section class="card detail-hero" style="--c:${h.color}">
         <span class="tile big">${esc(h.emoji)}</span>
         <h1>${esc(h.name)}</h1>
@@ -1897,15 +1904,15 @@ function viewHabit() {
         <div class="card stat">${ic('shield')}<b class="num">${h.type === 'break' ? '–' : h.shieldBank}</b><span>Shields</span></div>
         <div class="card stat">${ic(third.i)}<b class="num">${third.v}</b><span>${third.l}</span></div>
       </div>
-      <section class="card pad">
+      <section class="card pad h-mastery">
         <div class="row between"><span class="eyebrow">Mastery goal</span><span class="small muted num">${wins}/${h.goal}</span></div>
         <div class="bar-line" style="margin-top:10px;height:8px"><i style="width:${goalPct}%"></i></div>
       </section>
-      <section class="card pad">
+      <section class="card pad h-activity">
         <div class="row between"><span class="eyebrow">Activity</span><span class="small muted num">${totalWins(h)} wins</span></div>
         ${heatmapHtml(h)}
       </section>
-      ${h.type === 'break' ? '' : `<section class="card pad"><div class="eyebrow">Milestones</div><div class="miles">${(h.type === 'weekly' ? WEEK_MILESTONES : MILESTONES).map((m) => `<span class="mile ${h.milestones.includes(m) ? 'on' : ''}">${ic('trophy', 'sm')}${m}${h.type === 'weekly' ? ' wk' : ' d'}</span>`).join('')}</div></section>`}
+      ${h.type === 'break' ? '' : `<section class="card pad h-miles"><div class="eyebrow">Milestones</div><div class="miles">${(h.type === 'weekly' ? WEEK_MILESTONES : MILESTONES).map((m) => `<span class="mile ${h.milestones.includes(m) ? 'on' : ''}">${ic('trophy', 'sm')}${m}${h.type === 'weekly' ? ' wk' : ' d'}</span>`).join('')}</div></section>`}
       <div class="split">
         <section class="card pad">
           <div class="cal-head">
@@ -2904,6 +2911,11 @@ const handlers = {
     ui.day = d >= todayStr() ? null : d;
     haptic(8);
     render();
+  },
+  'cal-goto': (el) => {
+    const d = el.dataset.d;
+    ui.day = d >= todayStr() ? null : d;
+    go('today');
   },
   'day-today': () => {
     if (!ui.day) return;
